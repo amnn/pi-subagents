@@ -54,8 +54,9 @@ pnpm test
 ```
 
 The suite uses temporary directories and fake child processes. It does not make
-real model requests. One integration-style test places a fake `pi` executable
-on `PATH` to verify child arguments and prompt cleanup.
+real model requests or launch child executables. Tests inject process creation
+while exercising the real lifecycle, session accounting after successful,
+failed, and cancelled runs, and private-file cleanup.
 
 Run one file:
 

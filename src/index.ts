@@ -35,11 +35,11 @@
  *
  *     Review the delegated scope and return a concise report.
  *
- * A call starts `pi` in JSON print mode without a session or custom extensions,
- * preventing recursive delegation while preserving normal built-in tools and
- * filesystem effects. The agent body is appended to the child system prompt;
- * `task` is sent as the child user prompt. Model and thinking overrides come
- * only from agent frontmatter.
+ * A call starts `pi` in JSON print mode with a private temporary session and no
+ * custom extensions, preventing recursive delegation while preserving normal
+ * built-in tools and filesystem effects. The agent body is appended to the
+ * child system prompt; `task` is sent as the child user prompt. Model and
+ * thinking overrides come only from agent frontmatter.
  *
  * Child thinking, narration, and tool activity are available as progress. A
  * successful final result contains only text selected from the terminal
@@ -259,10 +259,14 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      for (const record of result.accounting?.records ?? [])
+        pi.appendUsage(record);
+
       const prepared = await prepareModelOutput(result);
       return {
         content: [{ type: "text", text: prepared.text }],
         details: prepared.result,
+        usage: result.accounting?.unattributed,
       };
     },
   });
