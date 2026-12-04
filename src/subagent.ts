@@ -17,6 +17,7 @@ import * as path from "node:path";
 import type { ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { readSubagentAccounting } from "./usage.ts";
 import type {
   Agent,
   SubagentProgress,
@@ -80,6 +81,13 @@ const TERMINAL_STOP_REASONS = new Set([
   "deferred",
 ]);
 
+/** Process-creation boundary, injectable without replacing the child lifecycle. */
+type SpawnSubagent = (
+  command: string,
+  args: string[],
+  options: { cwd: string; shell: false; stdio: ["ignore", "pipe", "pipe"] },
+) => ChildProcessByStdio<null, Readable, Readable>;
+
 /** Runtime controls for one child-process collection lifecycle. */
 interface CollectOptions {
   /** Signal whose abortion requests child termination. */
@@ -139,9 +147,10 @@ interface ProtocolState {
  * settlement.
  *
  * The agent Markdown becomes an appended system prompt and the delegated task
- * becomes the user prompt of a stateless JSON print-mode `pi` process. The
- * resolved value contains the normalized process, protocol, and model outcome;
- * setup and spawn errors reject the operation.
+ * becomes the user prompt of a JSON print-mode `pi` process. Its private session
+ * is read for accounting after exit and then removed. The resolved value
+ * contains the normalized process, protocol, and model outcome; setup and spawn
+ * errors reject the operation.
  */
 export async function runSubagent(
   cwd: string,
@@ -149,6 +158,7 @@ export async function runSubagent(
   task: SubagentTask,
   signal?: AbortSignal,
   onProgress?: (progress: SubagentProgress) => void,
+  spawnProcess: SpawnSubagent = spawn,
 ): Promise<SubagentResult> {
   signal?.throwIfAborted();
 
@@ -165,7 +175,7 @@ export async function runSubagent(
     agent.prompt.trim(),
   ].join("\n");
 
-  const prompt = await createTempPrompt("prompt.md", systemPrompt);
+  const files = await createSubagentFiles(systemPrompt);
   try {
     signal?.throwIfAborted();
 
@@ -175,29 +185,35 @@ export async function runSubagent(
       "--mode",
       "json",
       "-p",
-      "--no-session",
+      "--session",
+      files.sessionPath,
       "--no-extensions",
       ...(agent.model ? ["--model", agent.model] : []),
       ...(agent.thinking ? ["--thinking", agent.thinking] : []),
       "--append-system-prompt",
-      prompt.path,
+      files.promptPath,
       taskPrompt,
     ];
 
-    const proc = spawn("pi", args, {
+    const proc = spawnProcess("pi", args, {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    return await collectSubagentProcess(proc, task, {
+    const result = await collectSubagentProcess(proc, task, {
       signal,
       onProgress,
-      cleanup: prompt.remove,
     });
-  } catch (error) {
-    await prompt.remove();
-    throw error;
+
+    result.accounting = await readSubagentAccounting(
+      files.sessionPath,
+      task.agent,
+    ).catch(() => undefined);
+
+    return result;
+  } finally {
+    await files.remove().catch(() => {});
   }
 }
 
@@ -675,19 +691,25 @@ function extractProgress(message: AgentMessage): string {
 }
 
 /**
- * Create a private temporary prompt and an idempotent directory-level remover.
- * The directory is `0700`, the file is `0600`, and setup failures remove any
- * partially created directory before being rethrown.
+ * Create private prompt and session files with an idempotent directory-level
+ * remover. The directory is `0700`, both files are `0600`, and setup failures
+ * remove any partially created directory before being rethrown.
  */
-export async function createTempPrompt(
-  name: string,
-  content: string,
-): Promise<{ path: string; remove: () => Promise<void> }> {
+export async function createSubagentFiles(systemPrompt: string): Promise<{
+  promptPath: string;
+  sessionPath: string;
+  remove: () => Promise<void>;
+}> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-  const file = path.join(dir, name);
+  const promptPath = path.join(dir, "prompt.md");
+  const sessionPath = path.join(dir, "session.jsonl");
   try {
     await fs.chmod(dir, 0o700);
-    await fs.writeFile(file, content, { encoding: "utf8", mode: 0o600 });
+    await fs.writeFile(sessionPath, "", { mode: 0o600 });
+    await fs.writeFile(promptPath, systemPrompt, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
   } catch (error) {
     await fs.rm(dir, { recursive: true, force: true });
     throw error;
@@ -695,7 +717,8 @@ export async function createTempPrompt(
 
   let removed = false;
   return {
-    path: file,
+    promptPath,
+    sessionPath,
     remove: async () => {
       if (removed) return;
       removed = true;
