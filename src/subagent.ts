@@ -530,10 +530,10 @@ export function collectSubagentProcess(
  *
  * `completed` requires a normal process exit with code zero, a terminal
  * `agent_end`, and a final textual assistant response with a `stop` reason.
- * Parent or model
- * cancellation produces `aborted`; every other invalid outcome produces
- * `failed`. Output is the final assistant text when present and otherwise the
- * latest assistant text.
+ * Parent or model cancellation produces `aborted`, with a cancellation
+ * diagnostic instead of incomplete-response diagnostics; every other invalid
+ * outcome produces `failed`. Output is the final assistant text when present
+ * and otherwise the latest assistant text.
  */
 function classifyResult(
   task: SubagentTask,
@@ -551,29 +551,39 @@ function classifyResult(
     finalMessage.content.some((content) => content.type === "toolCall");
 
   const processSucceeded = exitCode === 0 && processSignal === null;
+  const aborted =
+    parentSignal?.aborted === true || state.badStopReasons.has("aborted");
 
-  if (!state.agentEnded) diagnostics.push("Missing agent_end event");
-
-  if (!finalMessage) {
-    diagnostics.push("Missing final assistant response");
-  } else if (finalHasToolCall) {
-    diagnostics.push("Final assistant response still requested tools");
-  }
-
-  if (
-    finalMessage?.role === "assistant" &&
-    finalMessage.stopReason !== "stop" &&
-    !state.badStopReasons.has(
-      finalMessage.stopReason as "length" | "error" | "aborted",
-    )
-  ) {
-    diagnostics.push(
-      `Final assistant stop reason was ${String(finalMessage.stopReason)}`,
+  if (aborted) {
+    diagnostics.unshift(
+      parentSignal?.aborted
+        ? "Subagent cancelled by caller."
+        : "Subagent response was aborted.",
     );
-  }
+  } else {
+    if (!state.agentEnded) diagnostics.push("Missing agent_end event");
 
-  if (!finalText)
-    diagnostics.push("Final assistant response contained no text");
+    if (!finalMessage) {
+      diagnostics.push("Missing final assistant response");
+    } else if (finalHasToolCall) {
+      diagnostics.push("Final assistant response still requested tools");
+    }
+
+    if (
+      finalMessage?.role === "assistant" &&
+      finalMessage.stopReason !== "stop" &&
+      !state.badStopReasons.has(
+        finalMessage.stopReason as "length" | "error" | "aborted",
+      )
+    ) {
+      diagnostics.push(
+        `Final assistant stop reason was ${String(finalMessage.stopReason)}`,
+      );
+    }
+
+    if (!finalText)
+      diagnostics.push("Final assistant response contained no text");
+  }
 
   if (state.badStopReasons.has("length")) {
     diagnostics.push("Model output hit its length limit");
@@ -585,8 +595,6 @@ function classifyResult(
   if (state.errorMessage)
     diagnostics.push("Assistant reported an error message");
 
-  const aborted =
-    parentSignal?.aborted === true || state.badStopReasons.has("aborted");
   const status = aborted
     ? "aborted"
     : processSucceeded && diagnostics.length === 0
