@@ -11,7 +11,7 @@ import test from "node:test";
 
 import {
   collectSubagentProcess,
-  createTempPrompt,
+  createSubagentFiles,
   runSubagent,
 } from "../src/subagent.ts";
 
@@ -85,6 +85,22 @@ const task = {
   agent: "nits-review",
   label: "File order",
   task: "Review files",
+};
+
+const usage = {
+  input: 100,
+  output: 20,
+  cacheRead: 30,
+  cacheWrite: 40,
+  totalTokens: 190,
+  cost: {
+    input: 0.1,
+    output: 0.2,
+    cacheRead: 0.03,
+    cacheWrite: 0.04,
+    total: 0.37,
+    totalFromProvider: false,
+  },
 };
 
 test("successful result uses only final assistant text", async () => {
@@ -456,66 +472,196 @@ test("settlement clears the abort escalation timer", async () => {
   assert.deepEqual(proc.kills, ["SIGTERM"]);
 });
 
-test("runSubagent spawns one child and removes its prompt after close", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subagent-spawn-test-"));
-  const bin = path.join(root, "bin");
-  const capture = path.join(root, "argv.json");
-  await fs.mkdir(bin);
-  const fakePi = path.join(bin, "pi");
-  await fs.writeFile(
-    fakePi,
-    `#!/usr/bin/env node
-const fs = require("node:fs");
-fs.writeFileSync(process.env.SUBAGENT_ARGV_CAPTURE, JSON.stringify(process.argv.slice(2)));
-const message = { role: "assistant", content: [{ type: "text", text: "spawned report" }], stopReason: "stop" };
-console.log(JSON.stringify({ type: "session", version: 3, id: "test", timestamp: new Date(0).toISOString(), cwd: process.cwd() }));
-console.log(JSON.stringify({ type: "turn_start" }));
-console.log(JSON.stringify({ type: "message_end", message }));
-console.log(JSON.stringify({ type: "agent_end", messages: [message], willRetry: false }));
-console.log(JSON.stringify({ type: "agent_settled" }));
-`,
-    { mode: 0o700 },
-  );
+for (const outcome of ["completed", "failed", "aborted"] as const) {
+  for (const postFailure of outcome === "completed"
+    ? ["no", "accounting", "cleanup"]
+    : ["no"]) {
+    test(`runSubagent preserves ${outcome} outcome with ${postFailure} post-processing failure`, async (t) => {
+      const root = await fs.mkdtemp(
+        path.join(os.tmpdir(), "subagent-spawn-test-"),
+      );
 
-  const previousPath = process.env.PATH;
-  const previousCapture = process.env.SUBAGENT_ARGV_CAPTURE;
-  process.env.PATH = `${bin}:${previousPath ?? ""}`;
-  process.env.SUBAGENT_ARGV_CAPTURE = capture;
-  try {
-    const result = await runSubagent(
-      root,
-      {
-        name: "test",
-        description: "test",
-        prompt: "Review carefully.",
-        file: path.join(root, "test-agent.md"),
-      },
-      { agent: "test", label: "Spawn", task: "Do one thing" },
-    );
-    assert.equal(result.status, "completed");
-    assert.equal(result.output, "spawned report");
+      const proc = new FakeProcess();
+      let notifySpawn!: (args: string[]) => void;
+      const spawned = new Promise<string[]>((resolve) => {
+        notifySpawn = resolve;
+      });
 
-    const args = JSON.parse(await fs.readFile(capture, "utf8")) as string[];
-    assert(args.includes("--no-extensions"));
-    assert.equal(args.at(-1), "Do one thing");
-    const promptPath = args[args.indexOf("--append-system-prompt") + 1];
-    await assert.rejects(fs.stat(promptPath), { code: "ENOENT" });
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    if (previousCapture === undefined) delete process.env.SUBAGENT_ARGV_CAPTURE;
-    else process.env.SUBAGENT_ARGV_CAPTURE = previousCapture;
-    await fs.rm(root, { recursive: true, force: true });
+      const spawnProcess = t.mock.fn<
+        NonNullable<Parameters<typeof runSubagent>[5]>
+      >((_command, args, _options) => {
+        notifySpawn(args);
+        return child(proc);
+      });
+
+      let leftoverDirectory: string | undefined;
+      const readFile = fs.readFile;
+      const rm = fs.rm;
+
+      if (postFailure === "accounting") {
+        t.mock.method(
+          fs,
+          "readFile",
+          async (...args: Parameters<typeof fs.readFile>) => {
+            if (String(args[0]).endsWith("/session.jsonl"))
+              throw new Error("accounting unavailable");
+            return readFile(...args);
+          },
+        );
+      }
+
+      if (postFailure === "cleanup") {
+        t.mock.method(fs, "rm", async (...args: Parameters<typeof fs.rm>) => {
+          if (path.basename(String(args[0])).startsWith("pi-subagent-")) {
+            leftoverDirectory = String(args[0]);
+            throw new Error("cleanup unavailable");
+          }
+          return rm(...args);
+        });
+      }
+
+      try {
+        const controller = new AbortController();
+        const pending = runSubagent(
+          root,
+          {
+            name: "test",
+            description: "test",
+            prompt: "Review carefully.",
+            file: path.join(root, "test-agent.md"),
+          },
+          { agent: "test", label: "Spawn", task: "Do one thing" },
+          controller.signal,
+          undefined,
+          spawnProcess,
+        );
+
+        const args = await spawned;
+        assert.equal(spawnProcess.mock.callCount(), 1);
+        const [command, , options] = spawnProcess.mock.calls[0].arguments;
+        assert.equal(command, "pi");
+        assert.deepEqual(options, {
+          cwd: root,
+          shell: false,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        assert(args.includes("--no-extensions"));
+        assert.equal(args.at(-1), "Do one thing");
+        const sessionFile = args[args.indexOf("--session") + 1];
+        const promptPath = args[args.indexOf("--append-system-prompt") + 1];
+        assert.equal((await fs.stat(sessionFile)).mode & 0o777, 0o600);
+        assert.equal(
+          (await fs.stat(path.dirname(sessionFile))).mode & 0o777,
+          0o700,
+        );
+        assert.equal(path.dirname(promptPath), path.dirname(sessionFile));
+
+        const header = {
+          type: "session",
+          version: 3,
+          id: "test",
+          timestamp: new Date(0).toISOString(),
+          cwd: root,
+        };
+
+        const message = {
+          ...assistant([{ type: "text", text: "spawned report" }]),
+          provider: "test",
+          model: "model-a",
+          usage,
+        };
+
+        await fs.writeFile(
+          sessionFile,
+          [
+            header,
+            {
+              type: "message",
+              id: "m1",
+              parentId: null,
+              timestamp: header.timestamp,
+              message,
+            },
+          ]
+            .map((entry) => JSON.stringify(entry))
+            .join("\n") + "\n",
+        );
+
+        proc.send(header);
+        proc.send({ type: "turn_start" });
+        proc.send({ type: "message_start", message });
+        proc.send({ type: "message_end", message });
+
+        if (outcome === "aborted") {
+          controller.abort();
+          assert.deepEqual(proc.kills, ["SIGTERM"]);
+          proc.close(null, "SIGTERM");
+        } else {
+          proc.send({ type: "turn_end", message });
+          proc.send({ type: "agent_end", messages: [message] });
+          proc.send({ type: "agent_settled" });
+          proc.close(outcome === "failed" ? 1 : 0);
+        }
+
+        const result = await pending;
+        if (postFailure === "accounting") {
+          assert.equal(result.accounting, undefined);
+          assert.deepEqual(result.diagnostics, []);
+        } else {
+          assert.deepEqual(result.accounting?.records, [
+            {
+              kind: "subagent",
+              provider: "test",
+              model: "model-a",
+              usage,
+              note: "test",
+            },
+          ]);
+        }
+
+        assert.equal(result.status, outcome);
+        assert.equal(result.output, "spawned report");
+        assert.equal(result.accounting?.unattributed, undefined);
+
+        if (postFailure === "cleanup") {
+          assert.deepEqual(result.diagnostics, []);
+          assert.equal(leftoverDirectory, path.dirname(sessionFile));
+          await rm(leftoverDirectory!, {
+            recursive: true,
+            force: true,
+          });
+        }
+
+        await assert.rejects(fs.stat(sessionFile), { code: "ENOENT" });
+        await assert.rejects(fs.stat(path.dirname(sessionFile)), {
+          code: "ENOENT",
+        });
+        await assert.rejects(fs.stat(promptPath), { code: "ENOENT" });
+      } finally {
+        t.mock.restoreAll();
+        if (leftoverDirectory)
+          await rm(leftoverDirectory, { recursive: true, force: true });
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
   }
-});
+}
 
-test("temporary prompt cleanup is private and idempotent", async () => {
-  const prompt = await createTempPrompt("prompt.md", "secret");
-  assert.equal((await fs.stat(prompt.path)).mode & 0o777, 0o600);
-  assert.equal((await fs.stat(path.dirname(prompt.path))).mode & 0o777, 0o700);
-  await prompt.remove();
-  await prompt.remove();
-  await assert.rejects(fs.stat(prompt.path), { code: "ENOENT" });
+test("temporary subagent files are private and directory cleanup is idempotent", async () => {
+  const files = await createSubagentFiles("secret");
+  const dir = path.dirname(files.promptPath);
+  assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
+  assert.equal(path.dirname(files.sessionPath), dir);
+
+  for (const file of [files.promptPath, files.sessionPath]) {
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  }
+
+  assert.equal(await fs.readFile(files.promptPath, "utf8"), "secret");
+  assert.equal(await fs.readFile(files.sessionPath, "utf8"), "");
+  await files.remove();
+  await files.remove(); // idempotency test
+  await assert.rejects(fs.stat(dir), { code: "ENOENT" });
 });
 
 test("process error and close race settles and cleans up once", async () => {

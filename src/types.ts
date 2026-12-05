@@ -18,6 +18,8 @@
  * concurrency between sibling calls.
  */
 
+import type { UsageSummary } from "./usage.ts";
+
 /** A parsed markdown agent definition that can be launched as a child Pi. */
 export interface Agent {
   /**
@@ -158,6 +160,9 @@ export interface SubagentResult extends SubagentTask {
    * and diagnostics remain present on this result as well.
    */
   artifactPath?: string;
+
+  /** Usage read once from the private child session after process exit. */
+  accounting?: UsageSummary;
 }
 
 /**
