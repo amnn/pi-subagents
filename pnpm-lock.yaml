@@ -206,9 +206,6 @@ settings:
 overrides:
   minimatch@>=11.0.0 <11.0.10: ^11.0.10
   '@stablelib/ed25519@<2.0.3': ^2.0.3
-  zod@>=4.0.0 <4.6.6: ^4.6.6
-  brace-expansion@>=4.0.0 <5.0.9: ^5.0.9
-  undici@>=8.0.0 <8.9.0: ^8.9.0
 
 importers:
 
@@ -245,7 +242,7 @@ packages:
     resolution: {integrity: sha512-MH7LB20kNpGLUpPTe2OG5XvL/KhX8HUO9XyBaFjgFk6TLS4Xjt0VPIuMKywe7POKKPslX+QxSlVok9e+8kG5Nw==}
     hasBin: true
     peerDependencies:
-      zod: ^4.6.6
+      zod: ^3.25.0 || ^4.0.0
     peerDependenciesMeta:
       zod:
         optional: true
@@ -828,9 +825,9 @@ packages:
       '@smithy/hash-node': '>=4.3.0 <5'
       '@smithy/signature-v4': '>=5.4.0 <6'
       google-auth-library: '>=9.15.1 <12'
-      undici: ^8.9.0
+      undici: '>=5 <9'
       ws: ^8.21.0
-      zod: ^4.6.6
+      zod: ^3.25 || ^4.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
         optional: true
