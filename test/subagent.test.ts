@@ -402,6 +402,85 @@ test("a final tool-use message is not accepted as a report", async () => {
   );
 });
 
+test("caller cancellation replaces incomplete-response diagnostics and retains partial output", async (t) => {
+  for (const terminal of ["missing", "toolUse", "deferred"] as const) {
+    await t.test(terminal, async () => {
+      const proc = new FakeProcess();
+      const controller = new AbortController();
+      const pending = collectSubagentProcess(child(proc), task, {
+        signal: controller.signal,
+      });
+
+      proc.send({
+        type: "message_end",
+        message: assistant(
+          [{ type: "text", text: "partial report" }],
+          "toolUse",
+        ),
+      });
+
+      if (terminal !== "missing") {
+        finalEvents(
+          proc,
+          assistant(
+            terminal === "toolUse"
+              ? [{ type: "toolCall", id: "1", name: "read", arguments: {} }]
+              : [],
+            terminal,
+          ),
+        );
+      }
+
+      controller.abort();
+      proc.close(null, "SIGTERM");
+
+      const result = await pending;
+      assert.equal(result.status, "aborted");
+      assert.equal(result.output, "partial report");
+      assert.deepEqual(result.diagnostics, ["Subagent cancelled by caller."]);
+    });
+  }
+});
+
+test("model cancellation has a distinct diagnostic without requiring a final report", async () => {
+  const proc = new FakeProcess();
+  const pending = collectSubagentProcess(child(proc), task);
+  finalEvents(proc, assistant([], "aborted"));
+  proc.close(0);
+
+  const result = await pending;
+  assert.equal(result.status, "aborted");
+  assert.equal(result.output, "");
+  assert.deepEqual(result.diagnostics, ["Subagent response was aborted."]);
+});
+
+test("cancellation preserves independent protocol and model diagnostics", async () => {
+  const proc = new FakeProcess();
+  const controller = new AbortController();
+  const pending = collectSubagentProcess(child(proc), task, {
+    signal: controller.signal,
+  });
+
+  proc.sendRaw("not-json");
+  proc.send({
+    type: "message_end",
+    message: assistant([], "error", "provider failed"),
+  });
+
+  controller.abort();
+  proc.close(null, "SIGTERM");
+
+  const result = await pending;
+  assert.equal(result.status, "aborted");
+  assert.deepEqual(result.diagnostics, [
+    "Subagent cancelled by caller.",
+    "Malformed JSON on stdout line 1: not-json",
+    "Model reported an error",
+    "Assistant reported an error message",
+  ]);
+  assert.equal(result.errorMessage, "provider failed");
+});
+
 test("an already-aborted call is rejected before spawning", async () => {
   const controller = new AbortController();
   controller.abort();
@@ -453,6 +532,7 @@ test("parent abort terminates, escalates, and cleans up once", async () => {
 
   const result = await pending;
   assert.equal(result.status, "aborted");
+  assert.deepEqual(result.diagnostics, ["Subagent cancelled by caller."]);
   assert.equal(cleanupCalls, 1);
   assert.equal(removedListeners, 1);
 });
